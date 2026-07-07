@@ -26,11 +26,11 @@ const REPORT_TYPES = {
     role: 'CSAROC',
     color: 'blue'
   },
-  greeter: {
-    label: 'Greeter Bonus',
-    endpoint: 'greeter-report-card',
-    role: 'GREET',
-    color: 'green'
+  team_bay: {
+    label: 'Team Bay Bonus (Upper + Lower)',
+    endpoint: 'team-report-card',
+    role: 'TEAM_BAY',   // special: fetched via UPPER BAY + LOWER BAY union
+    color: 'orange'
   },
   manager: {
     label: 'Manager Bonus',
@@ -41,11 +41,16 @@ const REPORT_TYPES = {
 }
 
 // Qualification filter options
+// Note: percentage-based filters apply to CSA only. Team Bay uses a flat
+// 100-invoice-per-role minimum, so the percentage filters are hidden for it.
 const QUALIFICATION_FILTERS = {
   all: { label: 'All Employees', description: 'Everyone with activity', minPct: 0 },
   visible: { label: 'Visible (10%+)', description: 'On report card but may not qualify', minPct: 10 },
   qualified: { label: 'Qualified (15%+)', description: 'Meets bonus threshold', minPct: 15 }
 }
+
+// Team Bay qualification minimum (invoices per role)
+const TEAM_BAY_MIN_INVOICES = 100
 
 // Sort options
 const SORT_OPTIONS = {
@@ -186,6 +191,59 @@ export default function ReportViewer({ session }) {
           store_total_invoices: 0, 
           invoice_percentage: 100 
         })))
+      } else if (reportType === 'team_bay') {
+        // Team Bay: fetch UPPER BAY and LOWER BAY separately, then merge by
+        // user_id. A tech can work both roles and qualify for one or both
+        // independently, so we track per-role invoice counts and show them
+        // broken out in the dropdown.
+        const [upperRes, lowerRes] = await Promise.all([
+          supabase.rpc('get_employees_by_role', {
+            p_role: 'UPPER BAY',
+            p_start_date: startDate,
+            p_end_date: endDate
+          }),
+          supabase.rpc('get_employees_by_role', {
+            p_role: 'LOWER BAY',
+            p_start_date: startDate,
+            p_end_date: endDate
+          })
+        ])
+
+        if (upperRes.error) throw upperRes.error
+        if (lowerRes.error) throw lowerRes.error
+
+        const merged = new Map()
+
+        for (const emp of (upperRes.data || [])) {
+          merged.set(emp.user_id, {
+            ...emp,
+            upper_invoice_count: emp.invoice_count || 0,
+            lower_invoice_count: 0
+          })
+        }
+        for (const emp of (lowerRes.data || [])) {
+          if (merged.has(emp.user_id)) {
+            const existing = merged.get(emp.user_id)
+            existing.lower_invoice_count = emp.invoice_count || 0
+          } else {
+            merged.set(emp.user_id, {
+              ...emp,
+              upper_invoice_count: 0,
+              lower_invoice_count: emp.invoice_count || 0
+            })
+          }
+        }
+
+        // invoice_count = max of the two roles (used for sorting);
+        // invoice_percentage kept at 100 so existing percentage sorters
+        // don't break, but it is not shown for Team Bay.
+        const mergedList = Array.from(merged.values()).map(emp => ({
+          ...emp,
+          invoice_count: Math.max(emp.upper_invoice_count, emp.lower_invoice_count),
+          invoice_percentage: 100
+        }))
+
+        setAllEmployees(mergedList)
       } else {
         const { data, error } = await supabase
           .rpc('get_employees_by_role', { 
@@ -213,10 +271,20 @@ export default function ReportViewer({ session }) {
       filtered = filtered.filter(emp => selectedStores.includes(emp.store_number))
     }
     
-    // Filter by qualification percentage
-    const minPct = QUALIFICATION_FILTERS[qualificationFilter].minPct
-    if (minPct > 0) {
-      filtered = filtered.filter(emp => emp.invoice_percentage >= minPct)
+    if (reportType === 'team_bay') {
+      // Team Bay: flat per-role minimum. Show anyone who hit the minimum in
+      // EITHER role (they may qualify for one or both). The report card itself
+      // reports qualified/not per role.
+      filtered = filtered.filter(emp =>
+        (emp.upper_invoice_count || 0) >= TEAM_BAY_MIN_INVOICES ||
+        (emp.lower_invoice_count || 0) >= TEAM_BAY_MIN_INVOICES
+      )
+    } else {
+      // CSA: filter by qualification percentage
+      const minPct = QUALIFICATION_FILTERS[qualificationFilter].minPct
+      if (minPct > 0) {
+        filtered = filtered.filter(emp => emp.invoice_percentage >= minPct)
+      }
     }
     
     // Sort
@@ -625,24 +693,41 @@ export default function ReportViewer({ session }) {
 
         {/* Row 3: Qualification Filter and Sort */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
-          {/* Qualification Filter */}
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">
-              Qualification Filter
-            </label>
-            <select
-              value={qualificationFilter}
-              onChange={(e) => setQualificationFilter(e.target.value)}
-              className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-jl-red"
-            >
-              {Object.entries(QUALIFICATION_FILTERS).map(([key, val]) => (
-                <option key={key} value={key}>{val.label}</option>
-              ))}
-            </select>
-            <p className="text-xs text-gray-500 mt-1">
-              {QUALIFICATION_FILTERS[qualificationFilter].description}
-            </p>
-          </div>
+          {/* Qualification Filter — CSA only (percentage-based). Team Bay uses
+              a flat 100-invoice-per-role minimum applied automatically. */}
+          {reportType === 'csa' ? (
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                Qualification Filter
+              </label>
+              <select
+                value={qualificationFilter}
+                onChange={(e) => setQualificationFilter(e.target.value)}
+                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-jl-red"
+              >
+                {Object.entries(QUALIFICATION_FILTERS).map(([key, val]) => (
+                  <option key={key} value={key}>{val.label}</option>
+                ))}
+              </select>
+              <p className="text-xs text-gray-500 mt-1">
+                {QUALIFICATION_FILTERS[qualificationFilter].description}
+              </p>
+            </div>
+          ) : reportType === 'team_bay' ? (
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                Qualification
+              </label>
+              <div className="w-full px-3 py-2 border border-gray-200 rounded-md bg-gray-50 text-sm text-gray-600">
+                Flat 100-invoice minimum per role
+              </div>
+              <p className="text-xs text-gray-500 mt-1">
+                Shows techs who hit 100+ in Upper or Lower Bay
+              </p>
+            </div>
+          ) : (
+            <div />
+          )}
 
           {/* Sort By */}
           <div>
@@ -685,7 +770,13 @@ export default function ReportViewer({ session }) {
                   </>
                 )}
               </span>
-              {filteredEmployees.length > 0 && !loadingEmployees && (
+              {filteredEmployees.length > 0 && !loadingEmployees && reportType === 'team_bay' && (
+                <span className="text-xs text-gray-400">
+                  {filteredEmployees.filter(e => (e.upper_invoice_count || 0) >= TEAM_BAY_MIN_INVOICES).length} qualify Upper •{' '}
+                  {filteredEmployees.filter(e => (e.lower_invoice_count || 0) >= TEAM_BAY_MIN_INVOICES).length} qualify Lower
+                </span>
+              )}
+              {filteredEmployees.length > 0 && !loadingEmployees && reportType !== 'team_bay' && reportType !== 'manager' && (
                 <span className="text-xs text-gray-400">
                   {filteredEmployees.filter(e => e.invoice_percentage >= 15).length} qualified (15%+) •{' '}
                   {filteredEmployees.filter(e => e.invoice_percentage >= 10 && e.invoice_percentage < 15).length} near (10-15%)
@@ -746,7 +837,12 @@ export default function ReportViewer({ session }) {
                 </option>
                 {filteredEmployees.map((emp) => (
                   <option key={emp.user_id} value={emp.user_id}>
-                    {emp.first_name} {emp.last_name} - {STORES[emp.store_number] || emp.store_number} ({emp.invoice_percentage?.toFixed(1)}%)
+                    {emp.first_name} {emp.last_name} - {STORES[emp.store_number] || emp.store_number}
+                    {reportType === 'team_bay'
+                      ? ` (${emp.upper_invoice_count || 0} UB / ${emp.lower_invoice_count || 0} LB)`
+                      : reportType === 'manager'
+                        ? ''
+                        : ` (${emp.invoice_percentage?.toFixed(1)}%)`}
                   </option>
                 ))}
               </select>
@@ -833,10 +929,23 @@ export default function ReportViewer({ session }) {
                         <span className="text-sm">
                           {emp.first_name} {emp.last_name}
                           <span className="text-gray-400 ml-1">
-                            ({emp.store_number}) 
-                            <span className={emp.invoice_percentage >= 15 ? 'text-green-600 font-medium' : emp.invoice_percentage >= 10 ? 'text-yellow-600' : ''}>
-                              {' '}{emp.invoice_percentage?.toFixed(1)}%
-                            </span>
+                            ({emp.store_number})
+                            {reportType === 'team_bay' ? (
+                              <span>
+                                {' '}
+                                <span className={(emp.upper_invoice_count || 0) >= TEAM_BAY_MIN_INVOICES ? 'text-green-600 font-medium' : ''}>
+                                  {emp.upper_invoice_count || 0} UB
+                                </span>
+                                {' / '}
+                                <span className={(emp.lower_invoice_count || 0) >= TEAM_BAY_MIN_INVOICES ? 'text-green-600 font-medium' : ''}>
+                                  {emp.lower_invoice_count || 0} LB
+                                </span>
+                              </span>
+                            ) : (
+                              <span className={emp.invoice_percentage >= 15 ? 'text-green-600 font-medium' : emp.invoice_percentage >= 10 ? 'text-yellow-600' : ''}>
+                                {' '}{emp.invoice_percentage?.toFixed(1)}%
+                              </span>
+                            )}
                           </span>
                         </span>
                       </label>
