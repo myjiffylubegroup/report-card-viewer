@@ -52,15 +52,16 @@ const QUALIFICATION_FILTERS = {
 // Team Bay qualification minimum (invoices per role)
 const TEAM_BAY_MIN_INVOICES = 100
 
+// CSA qualification minimum (invoices for the month) — H2 2026 flat model
+const CSA_MIN_INVOICES = 100
+
 // Sort options
 const SORT_OPTIONS = {
   name: { label: 'Name (A-Z)', fn: (a, b) => `${a.last_name} ${a.first_name}`.localeCompare(`${b.last_name} ${b.first_name}`) },
   nameDesc: { label: 'Name (Z-A)', fn: (a, b) => `${b.last_name} ${b.first_name}`.localeCompare(`${a.last_name} ${a.first_name}`) },
   store: { label: 'Store', fn: (a, b) => a.store_number - b.store_number },
   invoices: { label: 'Invoices (High-Low)', fn: (a, b) => b.invoice_count - a.invoice_count },
-  invoicesAsc: { label: 'Invoices (Low-High)', fn: (a, b) => a.invoice_count - b.invoice_count },
-  percentage: { label: 'Percentage (High-Low)', fn: (a, b) => b.invoice_percentage - a.invoice_percentage },
-  percentageAsc: { label: 'Percentage (Low-High)', fn: (a, b) => a.invoice_percentage - b.invoice_percentage }
+  invoicesAsc: { label: 'Invoices (Low-High)', fn: (a, b) => a.invoice_count - b.invoice_count }
 }
 
 // Preset periods
@@ -338,12 +339,14 @@ export default function ReportViewer({ session }) {
         (emp.upper_invoice_count || 0) >= threshold ||
         (emp.lower_invoice_count || 0) >= threshold
       )
+    } else if (reportType === 'csa') {
+      // CSA: same flat 100-invoice model as Team Bay (single CSAROC role).
+      // Prorated for preview so on-pace CSAs show up mid-month; full 100 for
+      // final months. Display filter only — payout still requires a true 100.
+      const threshold = getProratedThreshold(selectedPeriod, useCustomDates, customDates, CSA_MIN_INVOICES)
+      filtered = filtered.filter(emp => (emp.invoice_count || 0) >= threshold)
     } else {
-      // CSA: filter by qualification percentage
-      const minPct = QUALIFICATION_FILTERS[qualificationFilter].minPct
-      if (minPct > 0) {
-        filtered = filtered.filter(emp => emp.invoice_percentage >= minPct)
-      }
+      // Manager: store-based, no invoice filter (all managers shown).
     }
     
     // Sort
@@ -601,15 +604,25 @@ export default function ReportViewer({ session }) {
   function exportToCsv() {
     if (batchReports.length === 0) return
     
-    const headers = ['Employee Name', 'Store', 'Store Name', 'Invoice %', 'Bonus Amount', 'Qualified']
-    const rows = batchReports.map(r => [
-      r.data.employee_name || `${r.employee.first_name} ${r.employee.last_name}`,
-      r.employee.store_number,
-      STORES[r.employee.store_number] || '',
-      r.employee.invoice_percentage?.toFixed(1) + '%',
-      '$' + (r.data.total_bonus || 0).toFixed(2),
-      r.data.is_qualified ? 'Yes' : 'No'
-    ])
+    const isTeam = reportType === 'team_bay'
+    const headers = isTeam
+      ? ['Employee Name', 'Store', 'Store Name', 'Upper Invoices', 'Lower Invoices', 'Bonus Amount', 'Qualified']
+      : ['Employee Name', 'Store', 'Store Name', 'Invoices', 'Bonus Amount', 'Qualified']
+    const rows = batchReports.map(r => {
+      const base = [
+        r.data.employee_name || `${r.employee.first_name} ${r.employee.last_name}`,
+        r.employee.store_number,
+        STORES[r.employee.store_number] || '',
+      ]
+      const tail = [
+        '$' + (r.data.total_bonus || 0).toFixed(2),
+        r.data.is_qualified ? 'Yes' : 'No'
+      ]
+      if (isTeam) {
+        return [...base, r.employee.upper_invoice_count || 0, r.employee.lower_invoice_count || 0, ...tail]
+      }
+      return [...base, r.employee.invoice_count || 0, ...tail]
+    })
     
     const csvContent = [
       headers.join(','),
@@ -752,46 +765,31 @@ export default function ReportViewer({ session }) {
 
         {/* Row 3: Qualification Filter and Sort */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
-          {/* Qualification Filter — CSA only (percentage-based). Team Bay uses
-              a flat 100-invoice-per-role minimum applied automatically. */}
-          {reportType === 'csa' ? (
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Qualification Filter
-              </label>
-              <select
-                value={qualificationFilter}
-                onChange={(e) => setQualificationFilter(e.target.value)}
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-jl-red"
-              >
-                {Object.entries(QUALIFICATION_FILTERS).map(([key, val]) => (
-                  <option key={key} value={key}>{val.label}</option>
-                ))}
-              </select>
-              <p className="text-xs text-gray-500 mt-1">
-                {QUALIFICATION_FILTERS[qualificationFilter].description}
-              </p>
-            </div>
-          ) : reportType === 'team_bay' ? (
+          {/* Qualification — CSA and Team Bay both use a flat 100-invoice
+              minimum (prorated for mid-month preview). Manager has no filter. */}
+          {(reportType === 'csa' || reportType === 'team_bay') ? (
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-1">
                 Qualification
               </label>
               <div className="w-full px-3 py-2 border border-gray-200 rounded-md bg-gray-50 text-sm text-gray-600">
                 {(() => {
-                  const t = getProratedThreshold(selectedPeriod, useCustomDates, customDates, TEAM_BAY_MIN_INVOICES)
+                  const min = reportType === 'team_bay' ? TEAM_BAY_MIN_INVOICES : CSA_MIN_INVOICES
+                  const t = getProratedThreshold(selectedPeriod, useCustomDates, customDates, min)
                   const isFinal = !useCustomDates && selectedPeriod?.type === 'final'
-                  return isFinal || t >= TEAM_BAY_MIN_INVOICES
-                    ? `Flat ${TEAM_BAY_MIN_INVOICES}-invoice minimum per role`
-                    : `On-pace threshold: ${t}+ per role (prorated)`
+                  const perRole = reportType === 'team_bay' ? ' per role' : ''
+                  return isFinal || t >= min
+                    ? `Flat ${min}-invoice minimum${perRole}`
+                    : `On-pace threshold: ${t}+${perRole} (prorated)`
                 })()}
               </div>
               <p className="text-xs text-gray-500 mt-1">
                 {(() => {
                   const isFinal = !useCustomDates && selectedPeriod?.type === 'final'
+                  const min = reportType === 'team_bay' ? TEAM_BAY_MIN_INVOICES : CSA_MIN_INVOICES
                   return isFinal
-                    ? 'Final month — full 100 required'
-                    : 'Mid-month pace. Payout still requires a true 100 for the month.'
+                    ? `Final month — full ${min} required`
+                    : `Mid-month pace. Payout still requires a true ${min} for the month.`
                 })()}
               </p>
             </div>
@@ -851,12 +849,16 @@ export default function ReportViewer({ session }) {
                   </span>
                 )
               })()}
-              {filteredEmployees.length > 0 && !loadingEmployees && reportType !== 'team_bay' && reportType !== 'manager' && (
-                <span className="text-xs text-gray-400">
-                  {filteredEmployees.filter(e => e.invoice_percentage >= 15).length} qualified (15%+) •{' '}
-                  {filteredEmployees.filter(e => e.invoice_percentage >= 10 && e.invoice_percentage < 15).length} near (10-15%)
-                </span>
-              )}
+              {filteredEmployees.length > 0 && !loadingEmployees && reportType === 'csa' && (() => {
+                const t = getProratedThreshold(selectedPeriod, useCustomDates, customDates, CSA_MIN_INVOICES)
+                const isFinal = !useCustomDates && selectedPeriod?.type === 'final'
+                const word = (isFinal || t >= CSA_MIN_INVOICES) ? 'qualified' : 'on pace'
+                return (
+                  <span className="text-xs text-gray-400">
+                    {filteredEmployees.filter(e => (e.invoice_count || 0) >= t).length} {word} ({t}+ invoices)
+                  </span>
+                )
+              })()}
             </div>
           </div>
         )}
@@ -925,15 +927,19 @@ export default function ReportViewer({ session }) {
                     } else {
                       teamLabel = ` (${ub} UB / ${lb} LB)`
                     }
+                  } else if (reportType === 'csa') {
+                    const t = getProratedThreshold(selectedPeriod, useCustomDates, customDates, CSA_MIN_INVOICES)
+                    const isFinal = !useCustomDates && selectedPeriod?.type === 'final'
+                    const showProj = !isFinal && t < CSA_MIN_INVOICES
+                    const cnt = emp.invoice_count || 0
+                    teamLabel = showProj
+                      ? ` (${cnt} →~${projectFullMonth(cnt, selectedPeriod, useCustomDates, customDates)})`
+                      : ` (${cnt} invoices)`
                   }
                   return (
                     <option key={emp.user_id} value={emp.user_id}>
                       {emp.first_name} {emp.last_name} - {STORES[emp.store_number] || emp.store_number}
-                      {reportType === 'team_bay'
-                        ? teamLabel
-                        : reportType === 'manager'
-                          ? ''
-                          : ` (${emp.invoice_percentage?.toFixed(1)}%)`}
+                      {reportType === 'manager' ? '' : teamLabel}
                     </option>
                   )
                 })}
@@ -1038,6 +1044,17 @@ export default function ReportViewer({ session }) {
                                   <span className={(emp.lower_invoice_count || 0) >= t ? 'text-green-600 font-medium' : ''}>
                                     {emp.lower_invoice_count || 0} LB{showProj ? ` →~${lbProj}` : ''}
                                   </span>
+                                </span>
+                              )
+                            })() : reportType === 'csa' ? (() => {
+                              const t = getProratedThreshold(selectedPeriod, useCustomDates, customDates, CSA_MIN_INVOICES)
+                              const isFinal = !useCustomDates && selectedPeriod?.type === 'final'
+                              const showProj = !isFinal && t < CSA_MIN_INVOICES
+                              const cnt = emp.invoice_count || 0
+                              const proj = projectFullMonth(cnt, selectedPeriod, useCustomDates, customDates)
+                              return (
+                                <span className={cnt >= t ? 'text-green-600 font-medium' : ''}>
+                                  {' '}{cnt}{showProj ? ` →~${proj}` : ''} invoices
                                 </span>
                               )
                             })() : (
