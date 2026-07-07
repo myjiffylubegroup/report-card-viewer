@@ -102,6 +102,63 @@ function formatDate(date) {
   return date.toISOString().split('T')[0]
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Team Bay pace helpers
+//
+// Team Bay qualification is a flat 100 invoices per role for the FULL month.
+// Mid-month (preview) that threshold hasn't had time to accrue, so for DISPLAY
+// ONLY we prorate it by the number of days actually elapsed in the selected
+// window. This never changes real qualification — it only controls who shows
+// up in the viewer and how the pace indicator reads.
+//
+// days elapsed = inclusive day count of the selected window (matches the
+// invoice window: start..end inclusive). We divide by the number of days in
+// that window's month so the numerator (invoices in N days) and denominator
+// (pace expectation over N days) line up.
+// ─────────────────────────────────────────────────────────────────────────────
+
+function daysInMonthOf(dateStr) {
+  const [y, m] = dateStr.split('-').map(Number)
+  return new Date(y, m, 0).getDate() // day 0 of next month = last day of this month
+}
+
+function inclusiveDaySpan(startStr, endStr) {
+  const start = new Date(startStr + 'T00:00:00')
+  const end = new Date(endStr + 'T00:00:00')
+  const ms = end - start
+  return Math.floor(ms / (1000 * 60 * 60 * 24)) + 1 // +1 = inclusive
+}
+
+// Returns the prorated per-role display threshold for a period.
+// Final periods return the full minimum; preview periods prorate by elapsed days.
+function getProratedThreshold(period, useCustomDates, customDates, fullMin) {
+  if (!period && !useCustomDates) return fullMin
+
+  const type = useCustomDates ? 'preview' : (period?.type || 'preview')
+  const start = useCustomDates ? customDates.start : period?.start
+  const end = useCustomDates ? customDates.end : period?.end
+
+  if (type === 'final' || !start || !end) return fullMin
+
+  const elapsed = inclusiveDaySpan(start, end)
+  const monthDays = daysInMonthOf(start)
+  if (!monthDays || elapsed >= monthDays) return fullMin
+
+  return Math.max(1, Math.round(fullMin * (elapsed / monthDays)))
+}
+
+// Projects an in-window invoice count to a full-month estimate.
+function projectFullMonth(count, period, useCustomDates, customDates) {
+  const start = useCustomDates ? customDates.start : period?.start
+  const end = useCustomDates ? customDates.end : period?.end
+  if (!start || !end) return count
+
+  const elapsed = inclusiveDaySpan(start, end)
+  const monthDays = daysInMonthOf(start)
+  if (!elapsed) return count
+  return Math.round((count / elapsed) * monthDays)
+}
+
 export default function ReportViewer({ session }) {
   // Filter states
   const [reportType, setReportType] = useState('csa')
@@ -149,7 +206,7 @@ export default function ReportViewer({ session }) {
   // Filter and sort employees when filters change
   useEffect(() => {
     applyFiltersAndSort()
-  }, [allEmployees, selectedStores, qualificationFilter, sortBy])
+  }, [allEmployees, selectedStores, qualificationFilter, sortBy, reportType, selectedPeriod, useCustomDates, customDates.start, customDates.end])
 
   async function fetchEmployees() {
     setLoadingEmployees(true)
@@ -272,12 +329,14 @@ export default function ReportViewer({ session }) {
     }
     
     if (reportType === 'team_bay') {
-      // Team Bay: flat per-role minimum. Show anyone who hit the minimum in
-      // EITHER role (they may qualify for one or both). The report card itself
-      // reports qualified/not per role.
+      // Team Bay: prorated per-role minimum for display. Final periods use the
+      // full 100; preview periods prorate by elapsed days so on-pace techs show
+      // up mid-month. Real qualification is unaffected — the report card itself
+      // still requires a true 100 for the month.
+      const threshold = getProratedThreshold(selectedPeriod, useCustomDates, customDates, TEAM_BAY_MIN_INVOICES)
       filtered = filtered.filter(emp =>
-        (emp.upper_invoice_count || 0) >= TEAM_BAY_MIN_INVOICES ||
-        (emp.lower_invoice_count || 0) >= TEAM_BAY_MIN_INVOICES
+        (emp.upper_invoice_count || 0) >= threshold ||
+        (emp.lower_invoice_count || 0) >= threshold
       )
     } else {
       // CSA: filter by qualification percentage
@@ -719,10 +778,21 @@ export default function ReportViewer({ session }) {
                 Qualification
               </label>
               <div className="w-full px-3 py-2 border border-gray-200 rounded-md bg-gray-50 text-sm text-gray-600">
-                Flat 100-invoice minimum per role
+                {(() => {
+                  const t = getProratedThreshold(selectedPeriod, useCustomDates, customDates, TEAM_BAY_MIN_INVOICES)
+                  const isFinal = !useCustomDates && selectedPeriod?.type === 'final'
+                  return isFinal || t >= TEAM_BAY_MIN_INVOICES
+                    ? `Flat ${TEAM_BAY_MIN_INVOICES}-invoice minimum per role`
+                    : `On-pace threshold: ${t}+ per role (prorated)`
+                })()}
               </div>
               <p className="text-xs text-gray-500 mt-1">
-                Shows techs who hit 100+ in Upper or Lower Bay
+                {(() => {
+                  const isFinal = !useCustomDates && selectedPeriod?.type === 'final'
+                  return isFinal
+                    ? 'Final month — full 100 required'
+                    : 'Mid-month pace. Payout still requires a true 100 for the month.'
+                })()}
               </p>
             </div>
           ) : (
@@ -770,12 +840,17 @@ export default function ReportViewer({ session }) {
                   </>
                 )}
               </span>
-              {filteredEmployees.length > 0 && !loadingEmployees && reportType === 'team_bay' && (
-                <span className="text-xs text-gray-400">
-                  {filteredEmployees.filter(e => (e.upper_invoice_count || 0) >= TEAM_BAY_MIN_INVOICES).length} qualify Upper •{' '}
-                  {filteredEmployees.filter(e => (e.lower_invoice_count || 0) >= TEAM_BAY_MIN_INVOICES).length} qualify Lower
-                </span>
-              )}
+              {filteredEmployees.length > 0 && !loadingEmployees && reportType === 'team_bay' && (() => {
+                const t = getProratedThreshold(selectedPeriod, useCustomDates, customDates, TEAM_BAY_MIN_INVOICES)
+                const isFinal = !useCustomDates && selectedPeriod?.type === 'final'
+                const word = (isFinal || t >= TEAM_BAY_MIN_INVOICES) ? 'qualify' : 'on pace'
+                return (
+                  <span className="text-xs text-gray-400">
+                    {filteredEmployees.filter(e => (e.upper_invoice_count || 0) >= t).length} {word} Upper •{' '}
+                    {filteredEmployees.filter(e => (e.lower_invoice_count || 0) >= t).length} {word} Lower
+                  </span>
+                )
+              })()}
               {filteredEmployees.length > 0 && !loadingEmployees && reportType !== 'team_bay' && reportType !== 'manager' && (
                 <span className="text-xs text-gray-400">
                   {filteredEmployees.filter(e => e.invoice_percentage >= 15).length} qualified (15%+) •{' '}
@@ -835,16 +910,33 @@ export default function ReportViewer({ session }) {
                    filteredEmployees.length === 0 ? 'Select a period first' : 
                    'Select employee'}
                 </option>
-                {filteredEmployees.map((emp) => (
-                  <option key={emp.user_id} value={emp.user_id}>
-                    {emp.first_name} {emp.last_name} - {STORES[emp.store_number] || emp.store_number}
-                    {reportType === 'team_bay'
-                      ? ` (${emp.upper_invoice_count || 0} UB / ${emp.lower_invoice_count || 0} LB)`
-                      : reportType === 'manager'
-                        ? ''
-                        : ` (${emp.invoice_percentage?.toFixed(1)}%)`}
-                  </option>
-                ))}
+                {filteredEmployees.map((emp) => {
+                  let teamLabel = ''
+                  if (reportType === 'team_bay') {
+                    const t = getProratedThreshold(selectedPeriod, useCustomDates, customDates, TEAM_BAY_MIN_INVOICES)
+                    const isFinal = !useCustomDates && selectedPeriod?.type === 'final'
+                    const showProj = !isFinal && t < TEAM_BAY_MIN_INVOICES
+                    const ub = emp.upper_invoice_count || 0
+                    const lb = emp.lower_invoice_count || 0
+                    if (showProj) {
+                      const ubProj = projectFullMonth(ub, selectedPeriod, useCustomDates, customDates)
+                      const lbProj = projectFullMonth(lb, selectedPeriod, useCustomDates, customDates)
+                      teamLabel = ` (${ub} UB →~${ubProj} / ${lb} LB →~${lbProj})`
+                    } else {
+                      teamLabel = ` (${ub} UB / ${lb} LB)`
+                    }
+                  }
+                  return (
+                    <option key={emp.user_id} value={emp.user_id}>
+                      {emp.first_name} {emp.last_name} - {STORES[emp.store_number] || emp.store_number}
+                      {reportType === 'team_bay'
+                        ? teamLabel
+                        : reportType === 'manager'
+                          ? ''
+                          : ` (${emp.invoice_percentage?.toFixed(1)}%)`}
+                    </option>
+                  )
+                })}
               </select>
             </div>
 
@@ -930,18 +1022,25 @@ export default function ReportViewer({ session }) {
                           {emp.first_name} {emp.last_name}
                           <span className="text-gray-400 ml-1">
                             ({emp.store_number})
-                            {reportType === 'team_bay' ? (
-                              <span>
-                                {' '}
-                                <span className={(emp.upper_invoice_count || 0) >= TEAM_BAY_MIN_INVOICES ? 'text-green-600 font-medium' : ''}>
-                                  {emp.upper_invoice_count || 0} UB
+                            {reportType === 'team_bay' ? (() => {
+                              const t = getProratedThreshold(selectedPeriod, useCustomDates, customDates, TEAM_BAY_MIN_INVOICES)
+                              const ubProj = projectFullMonth(emp.upper_invoice_count || 0, selectedPeriod, useCustomDates, customDates)
+                              const lbProj = projectFullMonth(emp.lower_invoice_count || 0, selectedPeriod, useCustomDates, customDates)
+                              const isFinal = !useCustomDates && selectedPeriod?.type === 'final'
+                              const showProj = !isFinal && t < TEAM_BAY_MIN_INVOICES
+                              return (
+                                <span>
+                                  {' '}
+                                  <span className={(emp.upper_invoice_count || 0) >= t ? 'text-green-600 font-medium' : ''}>
+                                    {emp.upper_invoice_count || 0} UB{showProj ? ` →~${ubProj}` : ''}
+                                  </span>
+                                  {' / '}
+                                  <span className={(emp.lower_invoice_count || 0) >= t ? 'text-green-600 font-medium' : ''}>
+                                    {emp.lower_invoice_count || 0} LB{showProj ? ` →~${lbProj}` : ''}
+                                  </span>
                                 </span>
-                                {' / '}
-                                <span className={(emp.lower_invoice_count || 0) >= TEAM_BAY_MIN_INVOICES ? 'text-green-600 font-medium' : ''}>
-                                  {emp.lower_invoice_count || 0} LB
-                                </span>
-                              </span>
-                            ) : (
+                              )
+                            })() : (
                               <span className={emp.invoice_percentage >= 15 ? 'text-green-600 font-medium' : emp.invoice_percentage >= 10 ? 'text-yellow-600' : ''}>
                                 {' '}{emp.invoice_percentage?.toFixed(1)}%
                               </span>
