@@ -234,17 +234,17 @@ export default function ReportViewer({ session }) {
         // Query connecteam_users for Service Center Managers
         const { data, error } = await supabase
           .from('connecteam_users')
-          .select('employee_id, first_name, last_name, store_number')
+          .select('connecteam_user_id, first_name, last_name, store_number')
           .eq('is_archived', false)
           .eq('title', 'Service Center Manager')
           .order('store_number')
         
         if (error) throw error
         
-        // Map to expected format - user_id is employee_id, store_number already exists
+        // Map to expected format - user_id is only a list key, store_number already exists
         setAllEmployees((data || []).map(m => ({ 
           ...m, 
-          user_id: m.employee_id,
+          user_id: m.connecteam_user_id,
           invoice_count: 0, 
           store_total_invoices: 0, 
           invoice_percentage: 100 
